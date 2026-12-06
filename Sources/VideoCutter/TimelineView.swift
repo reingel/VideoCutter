@@ -38,19 +38,27 @@ struct TimelineView: View {
     /// Space a segment needs so its label fits comfortably.
     static let minSegmentWidth: CGFloat = 44
     static let maxVisibleRows = 5
-    static let maxRows = 60
+    static let maxRows = 1000  // rows are lazy, so only those on screen cost anything
     static let scrollerWidth = NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
     private let hitSlop: CGFloat = 6
 
     private var duration: Double { max(model.duration, 0.001) }
 
+    static let zoomRange = 1.0...4.0
+
+    /// Zoom levels 1–4:
+    /// - 1× is an overview: the whole video in the rows on screen (no scrolling).
+    /// - 4× gives typical short segments room for their number (at least 4× the overview).
+    /// - Levels in between grow geometrically.
     private var layout: Layout {
         var rows = 1
         if width > 0 {
-            let bounds = [0.0] + model.cuts + [duration]
-            let shortest = zip(bounds, bounds.dropFirst()).map { $1 - $0 }.min() ?? duration
-            let needed = max(width, Self.minSegmentWidth * CGFloat(duration / max(shortest, 0.01)))
-            rows = min(max(Int((needed * zoom / width).rounded(.up)), 1), Self.maxRows)
+            let fit = max(width, Self.minSegmentWidth * CGFloat(duration / model.shortSegment)) / width
+            let overview = min(Double(Self.maxVisibleRows), max(1, Double(fit).rounded(.up)))
+            let detailed = max(overview * 4, Double(fit))
+            let z = min(max(zoom, Self.zoomRange.lowerBound), Self.zoomRange.upperBound)
+            let target = overview * pow(detailed / overview, (z - 1) / 3)
+            rows = min(max(Int(target.rounded()), 1), Self.maxRows)
         }
         let visible = min(rows, Self.maxVisibleRows)
         let rowWidth = max(1, rows > visible ? width - Self.scrollerWidth : width)
@@ -104,8 +112,9 @@ struct TimelineView: View {
                                 content.background(AlwaysShowScroller())
                             }
                             .background(
-                                RowFollower(playback: model.playback, rowDuration: layout.rowDuration,
-                                            rows: layout.rows, enabled: drag == nil, proxy: proxy)
+                                RowFollower(model: model, playback: model.playback, rowDuration: layout.rowDuration,
+                                            rows: layout.rows, visibleRows: layout.visible,
+                                            enabled: drag == nil, proxy: proxy)
                             )
                         }
                     } else {
@@ -483,21 +492,62 @@ private struct Triangle: Shape {
     }
 }
 
-/// Scrolls the row containing the playhead into view when the timeline has more rows than fit.
+/// Keeps the playhead's row on the middle line of the timeline when it has more rows than fit,
+/// scrolling there with a short animation.
+/// - Paused: whenever the playhead moves to another row (click, keys, jumps), that row is centred.
+/// - Playing: when a new segment starts, the row it starts in is centred. Inside a segment that spans
+///   several rows nothing moves, so the view does not jump at every row; only if the playhead
+///   leaves the rows on screen is its row centred.
+/// The first and last rows stop at the top and bottom edges.
 private struct RowFollower: View {
+    let model: ProjectModel
     let playback: PlaybackController
     let rowDuration: Double
     let rows: Int
+    let visibleRows: Int
     let enabled: Bool
     let proxy: ScrollViewProxy
 
+    /// The row last put in the middle (an estimate of what is on screen).
+    @ViewState private var centered = 0
+
+    private func row(at t: Double) -> Int { min(rows - 1, max(0, Int(t / max(rowDuration, 0.001)))) }
+
+    private func center(_ r: Int, animated: Bool) {
+        // Where the view actually ends up: the first and last rows stop at the edges.
+        let half = visibleRows / 2
+        centered = min(max(r, half), max(half, rows - 1 - (visibleRows - 1 - half)))
+        if animated {
+            withAnimation(.easeInOut(duration: 0.25)) { proxy.scrollTo(r, anchor: .center) }
+        } else {
+            proxy.scrollTo(r, anchor: .center)
+        }
+    }
+
+    private func isOnScreen(_ r: Int) -> Bool {
+        let half = visibleRows / 2
+        return r >= centered - half && r <= centered + (visibleRows - 1 - half)
+    }
+
     var body: some View {
-        let row = min(rows - 1, max(0, Int(playback.currentTime / max(rowDuration, 0.001))))
+        let t = playback.currentTime
+        let row = row(at: t)
+        let segment = model.segmentIndex(at: t)
         Color.clear
+            .onChange(of: segment) { _, s in
+                guard enabled, playback.isPlaying else { return }
+                let start = model.bounds.indices.contains(s) ? model.bounds[s] : t
+                center(self.row(at: start), animated: true)
+            }
             .onChange(of: row) { _, r in
                 guard enabled else { return }
-                proxy.scrollTo(r)
+                if !playback.isPlaying || !isOnScreen(r) { center(r, animated: true) }
             }
+            .onChange(of: enabled) { _, on in
+                if on, !playback.isPlaying { center(row, animated: true) }  // drag ended
+            }
+            .onChange(of: rows) { center(row, animated: false) }  // zoom changed
+            .onAppear { center(row, animated: false) }
     }
 }
 

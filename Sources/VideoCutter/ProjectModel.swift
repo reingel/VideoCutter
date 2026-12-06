@@ -64,6 +64,9 @@ final class ProjectModel {
     private(set) var bounds: [Double] = [0, 0.001]
     /// Saved file number per segment ("01", "02", …), nil for discarded ones.
     private(set) var fileLabels: [String?] = ["01"]
+    /// A typical short segment length (5th percentile, at least 0.5 s): the timeline gives segments
+    /// this long room for their number, so one stray tiny segment does not multiply the rows.
+    private(set) var shortSegment: Double = 1
 
     /// Playback mode: true = segment playback (pause at each cut line), false = continuous.
     var segmentMode: Bool {
@@ -88,6 +91,20 @@ final class ProjectModel {
 
     let playback = PlaybackController()
 
+    // Timeline zoom: whole levels 1–4 (1 = the whole video on screen).
+    private(set) var zoom: Double = 1
+    /// The timeline's frame in window coordinates (AppKit, bottom-left origin), for ⌘-wheel zooming.
+    @ObservationIgnored var timelineFrame: CGRect = .zero
+
+    func setZoom(_ z: Double) {
+        let range = TimelineView.zoomRange
+        let level = min(max(z.rounded(), range.lowerBound), range.upperBound)
+        if level != zoom { zoom = level }
+    }
+
+    /// Moves `steps` zoom levels (> 0 zooms in).
+    func zoom(steps: Int) { setZoom(zoom + Double(steps)) }
+
     static let timelineFrameHeight = 90
     /// Cuts closer than this to each other (or the ends) are rejected.
     static let minGap = 0.2
@@ -103,6 +120,8 @@ final class ProjectModel {
     private func updateBounds() {
         let end = max(duration, 0.001)
         bounds = [0.0] + cuts + [end]
+        let lengths = zip(bounds, bounds.dropFirst()).map { $1 - $0 }.sorted()
+        shortSegment = max(lengths.isEmpty ? end : lengths[lengths.count / 20], 0.5)
         // Segment playback pauses on the first frame of the next take.
         playback.stops = cuts.map { $0 + frameDuration * 0.25 }
     }

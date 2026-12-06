@@ -3,8 +3,8 @@ import SwiftUI
 
 struct ContentView: View {
     @ViewState private var model = ProjectModel()
-    @ViewState private var zoom: Double = 1
     @ViewState private var keyMonitor: Any?
+    @ViewState private var wheelMonitor: Any?
 
     var body: some View {
         HStack(spacing: 0) {
@@ -18,7 +18,8 @@ struct ContentView: View {
                     .frame(minHeight: 160)
                 Divider()
                 if model.info != nil {
-                    TimelineView(model: model, zoom: zoom)
+                    TimelineView(model: model, zoom: model.zoom)
+                        .background(FrameReporter { model.timelineFrame = $0 })
                         .padding(.horizontal, 8)
                         .padding(.top, 6)
                 }
@@ -38,7 +39,7 @@ struct ContentView: View {
             // VIDEOCUTTER_OPEN=<file> opens a file at launch. (A plain path argument would make
             // AppKit treat it as a document and skip creating the main window.)
             let env = ProcessInfo.processInfo.environment
-            if let z = env["VIDEOCUTTER_ZOOM"].flatMap(Double.init) { zoom = z }  // dev
+            if let z = env["VIDEOCUTTER_ZOOM"].flatMap(Double.init) { model.setZoom(z) }  // dev
             if let path = env["VIDEOCUTTER_OPEN"] {
                 model.open(URL(fileURLWithPath: path))
                 if env["VIDEOCUTTER_CUT"] == "1" {  // dev: also run Cut once loading finishes
@@ -57,6 +58,7 @@ struct ContentView: View {
         }
         .onDisappear {
             if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+            if let wheelMonitor { NSEvent.removeMonitor(wheelMonitor) }
         }
     }
 
@@ -214,6 +216,10 @@ struct ContentView: View {
             ("더블클릭", "그 위치에 경계 추가"),
             ("Delete", "선택한 경계 삭제"),
         ]),
+        ("타임라인", [
+            ("⌘ + 휠", "확대 / 축소 (1× ~ 4×)"),
+            ("핀치", "확대 / 축소 (트랙패드)"),
+        ]),
         ("구간 저장 / 버림", [
             ("번호 클릭", "그 구간 저장 / 버림 전환"),
             ("X", "커서 구간 저장 / 버림 전환"),
@@ -239,10 +245,19 @@ struct ContentView: View {
             if model.info != nil {
                 HStack(spacing: 4) {
                     Text("타임라인 확대").foregroundStyle(.secondary)
-                    Image(systemName: "minus.magnifyingglass")
-                    Slider(value: $zoom, in: 1...6).frame(width: 90)
-                        .help("타임라인을 더 많은 줄로 펼쳐 경계선·커서를 더 세밀하게 다룹니다")
-                    Image(systemName: "plus.magnifyingglass")
+                    Button { model.zoom(steps: -1) } label: { Image(systemName: "minus.magnifyingglass") }
+                        .buttonStyle(.borderless)
+                        .disabled(model.zoom <= TimelineView.zoomRange.lowerBound)
+                        .help("타임라인 축소")
+                    Slider(value: Binding(get: { model.zoom }, set: { model.setZoom($0) }),
+                           in: TimelineView.zoomRange, step: 1)
+                        .frame(width: 70)
+                        .help("1×는 영상 전체를 한눈에, 4×는 구간 번호가 모두 들어갈 만큼 여러 줄로 펼칩니다. 타임라인 위에서 ⌘ + 마우스 휠(또는 핀치)로도 조절합니다.")
+                    Text("\(Int(model.zoom))×").monospacedDigit().frame(width: 22, alignment: .leading)
+                    Button { model.zoom(steps: 1) } label: { Image(systemName: "plus.magnifyingglass") }
+                        .buttonStyle(.borderless)
+                        .disabled(model.zoom >= TimelineView.zoomRange.upperBound)
+                        .help("타임라인 확대")
                 }
                 .foregroundStyle(.secondary)
                 Text(model.keptCount == model.segmentCount
@@ -262,6 +277,36 @@ struct ContentView: View {
     private func installKeyMonitor() {
         guard keyMonitor == nil else { return }
         let model = model
+        // ⌘ + wheel or pinch over the timeline zooms it; a plain wheel scrolls the rows as usual.
+        // Zoom moves in whole levels: one per wheel notch; trackpad scrolling and pinching
+        // accumulate until they amount to a level.
+        let gesture = ZoomAccumulator()
+        wheelMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .magnify]) { event in
+            let point = event.locationInWindow
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            // Read only what this event type has: e.g. `magnification` on a wheel event throws,
+            // and AppKit then drops the event (no scrolling at all).
+            let steps: Int?
+            if event.type == .magnify {
+                steps = gesture.add(event.magnification, per: 0.25, phase: event.phase)
+            } else if flags.contains(.command) {
+                let dy = event.scrollingDeltaY
+                if event.hasPreciseScrollingDeltas {
+                    steps = gesture.add(dy, per: 40, phase: event.phase)
+                } else {
+                    steps = dy > 0 ? 1 : dy < 0 ? -1 : 0
+                }
+            } else {
+                steps = nil
+            }
+            guard let steps else { return event }
+            let handled = MainActor.assumeIsolated { () -> Bool in
+                guard model.info != nil, model.timelineFrame.contains(point) else { return false }
+                if steps != 0 { model.zoom(steps: steps) }
+                return true
+            }
+            return handled ? nil : event
+        }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             let keyCode = event.keyCode
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -350,5 +395,48 @@ private struct PanelButton: View {
         .buttonStyle(.plain)
         .background(Color.primary.opacity(isEnabled ? 0.07 : 0.03), in: RoundedRectangle(cornerRadius: 8))
         .opacity(isEnabled ? 1 : 0.45)
+    }
+}
+
+/// Adds up small trackpad deltas (pinch or ⌘-scroll) into whole zoom steps.
+private final class ZoomAccumulator: @unchecked Sendable {
+    private var total: CGFloat = 0
+
+    func add(_ delta: CGFloat, per step: CGFloat, phase: NSEvent.Phase) -> Int {
+        if phase.contains(.began) { total = 0 }
+        total += delta
+        let steps = Int(total / step)
+        total -= CGFloat(steps) * step
+        if phase.contains(.ended) || phase.contains(.cancelled) { total = 0 }
+        return steps
+    }
+}
+
+/// Reports its frame in window coordinates whenever it moves or resizes; never takes mouse events.
+private struct FrameReporter: NSViewRepresentable {
+    let onChange: (CGRect) -> Void
+
+    func makeNSView(context: Context) -> ReporterView {
+        let view = ReporterView()
+        view.onChange = onChange
+        return view
+    }
+
+    func updateNSView(_ view: ReporterView, context: Context) {
+        view.onChange = onChange
+        view.report()
+    }
+
+    final class ReporterView: NSView {
+        var onChange: ((CGRect) -> Void)?
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func layout() { super.layout(); report() }
+        override func setFrameSize(_ newSize: NSSize) { super.setFrameSize(newSize); report() }
+        override func setFrameOrigin(_ newOrigin: NSPoint) { super.setFrameOrigin(newOrigin); report() }
+        override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); report() }
+        func report() {
+            guard window != nil else { return }
+            onChange?(convert(bounds, to: nil))
+        }
     }
 }
