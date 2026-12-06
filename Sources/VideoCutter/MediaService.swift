@@ -145,10 +145,20 @@ enum MediaService {
         return zip(bounds, bounds.dropFirst()).map { Segment(start: $0, end: $1) }
     }
 
+    /// Parts are saved in a folder named after the source, next to it: `holiday.asf` → `holiday/`.
+    static func outputFolder(for source: URL) -> URL {
+        source.deletingLastPathComponent()
+            .appendingPathComponent(source.deletingPathExtension().lastPathComponent, isDirectory: true)
+    }
+
     static func outputURLs(for source: URL, count: Int) -> [URL] {
-        let dir = source.deletingLastPathComponent()
+        let dir = outputFolder(for: source)
         let base = source.deletingPathExtension().lastPathComponent
-        return (1...max(1, count)).map { dir.appendingPathComponent("\(base)_\($0).mp4") }
+        // Zero-padded (01, 02, … 10, 11) so the files sort in order; wider past 99.
+        let digits = max(2, String(max(1, count)).count)
+        return (1...max(1, count)).map {
+            dir.appendingPathComponent("\(base)_\(String(format: "%0\(digits)d", $0)).mp4")
+        }
     }
 
     /// Audio bitrate of saved parts.

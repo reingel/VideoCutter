@@ -26,9 +26,11 @@ enum SelfTest {
             try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
             let renamed = outDir.appendingPathComponent(input.lastPathComponent)
             let outputs = MediaService.outputURLs(for: renamed, count: segments.count)
+            try FileManager.default.createDirectory(at: MediaService.outputFolder(for: renamed),
+                                                    withIntermediateDirectories: true)
             for (segment, output) in zip(segments, outputs) {
                 try await MediaService.exportSegment(input, info: info, segment: segment, to: output) { _ in }
-                print(String(format: "saved %@  %.3f–%.3f", output.lastPathComponent, segment.start, segment.end))
+                print(String(format: "saved %@  %.3f–%.3f", output.path.replacingOccurrences(of: outDir.path + "/", with: ""), segment.start, segment.end))
             }
             return 0
         } catch {

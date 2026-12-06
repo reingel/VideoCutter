@@ -281,7 +281,9 @@ final class ProjectModel {
         }
         playback.pause()
         let total = segments.reduce(0) { $0 + $1.duration }
+        let folder = MediaService.outputFolder(for: url)
         runMain("저장 중") { [self] in
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             var done = 0.0
             for (i, segment) in segments.enumerated() {
                 busy = "저장 중 (\(i + 1)/\(segments.count))"
@@ -294,7 +296,7 @@ final class ProjectModel {
                 done += segment.duration
             }
             let alert = NSAlert()
-            alert.messageText = "\(segments.count)개 파일을 저장했습니다"
+            alert.messageText = "\(segments.count)개 파일을 '\(folder.lastPathComponent)' 폴더에 저장했습니다"
             alert.informativeText = outputs.map(\.lastPathComponent).prefix(8).joined(separator: "\n")
                 + (outputs.count > 8 ? "\n…" : "")
             alert.addButton(withTitle: "확인")
