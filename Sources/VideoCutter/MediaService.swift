@@ -151,13 +151,26 @@ enum MediaService {
         return (1...max(1, count)).map { dir.appendingPathComponent("\(base)_\($0).mp4") }
     }
 
+    /// Audio bitrate of saved parts.
+    static let exportAudioRate = 128_000
+
+    /// Highest video bitrate of a saved part (nil when the source's rate is unknown).
+    /// H.264 needs less than the old codecs (WMV, MPEG-2) for the same picture; 85 % of the source's
+    /// total rate also leaves room for the audio.
+    static func videoRateCap(_ info: VideoInfo) -> Int? {
+        guard let rate = info.bitRate, rate > 0 else { return nil }
+        return max(500_000, rate * 85 / 100)
+    }
+
     static func exportSegment(_ url: URL, info: VideoInfo, segment: Segment, to output: URL,
                               onTime: @escaping @Sendable (Double) -> Void) async throws {
         var filters: [String] = []
         if info.interlaced { filters.append("yadif") }
         filters.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
-        let sourceRate = info.bitRate ?? 0
-        let videoRate = min(20_000_000, max(4_000_000, sourceRate * 2))
+        // Quality-based x264 (CRF 18, visually lossless), capped at the source's bitrate so a part is
+        // never larger per second than the original. A fixed bitrate made old low-rate files grow
+        // several times over. The hardware encoder is only a fallback (fixed rate, less efficient).
+        let cap = videoRateCap(info)
 
         func args(hardware: Bool) -> [String] {
             var a = ["-y"]
@@ -165,13 +178,14 @@ enum MediaService {
             a += ["-i", url.path, "-t", String(format: "%.4f", segment.duration),
                   "-map", "0:v:0", "-vf", filters.joined(separator: ",")]
             if hardware {
-                a += ["-c:v", "h264_videotoolbox", "-b:v", "\(videoRate)"]
+                a += ["-c:v", "h264_videotoolbox", "-b:v", "\(cap ?? 4_000_000)"]
             } else {
                 a += ["-c:v", "libx264", "-crf", "18", "-preset", "medium"]
+                if let cap { a += ["-maxrate", "\(cap)", "-bufsize", "\(cap * 2)"] }
             }
             a += ["-pix_fmt", "yuv420p"] + exactTimestamps
             if info.hasAudio {
-                a += ["-map", "0:a:0", "-c:a", "aac", "-b:a", "160k"]
+                a += ["-map", "0:a:0", "-c:a", "aac", "-b:a", "\(exportAudioRate)"]
             }
             a += ["-movflags", "+faststart", output.path]
             return a
@@ -179,11 +193,11 @@ enum MediaService {
 
         do {
             do {
-                _ = try await FFmpeg.runWithProgress(args(hardware: true), onTime: onTime)
-            } catch let error as FFmpegError {
-                // Hardware encoder unavailable or refused the stream: fall back to x264.
-                if case .notFound = error { throw error }
                 _ = try await FFmpeg.runWithProgress(args(hardware: false), onTime: onTime)
+            } catch let error as FFmpegError {
+                // ffmpeg built without libx264: fall back to the hardware encoder.
+                if case .notFound = error { throw error }
+                _ = try await FFmpeg.runWithProgress(args(hardware: true), onTime: onTime)
             }
         } catch {
             try? FileManager.default.removeItem(at: output)  // don't leave a truncated file behind
