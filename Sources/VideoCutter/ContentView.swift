@@ -36,6 +36,11 @@ struct ContentView: View {
         }
         .onAppear {
             installKeyMonitor()
+            // ⌘Q does not always run onDisappear: write the pending split first.
+            NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
+                                                   object: nil, queue: .main) { [model] _ in
+                MainActor.assumeIsolated { model.flushSidecar() }
+            }
             // VIDEOCUTTER_OPEN=<file> opens a file at launch. (A plain path argument would make
             // AppKit treat it as a document and skip creating the main window.)
             let env = ProcessInfo.processInfo.environment
@@ -57,6 +62,7 @@ struct ContentView: View {
             return true
         }
         .onDisappear {
+            model.flushSidecar()
             if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
             if let wheelMonitor { NSEvent.removeMonitor(wheelMonitor) }
         }

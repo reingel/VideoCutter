@@ -55,9 +55,11 @@ final class ProjectModel {
     private(set) var frames: [TimedFrame] = []
 
     // Editing
-    private(set) var cuts: [Double] = [] { didSet { updateBounds() } }
+    private(set) var cuts: [Double] = [] { didSet { updateBounds(); scheduleSidecarSave() } }
     /// One flag per segment (cuts.count + 1): discarded segments are not saved.
-    private(set) var discarded: [Bool] = [false] { didSet { updateLabels() } }
+    private(set) var discarded: [Bool] = [false] { didSet { updateLabels(); scheduleSidecarSave() } }
+    /// True once the cuts were changed by hand; Cut then asks before replacing them.
+    private(set) var edited = false
 
     /// Segment bounds including the start and end: segment i is bounds[i]..<bounds[i + 1].
     /// Cached with `cuts` so timeline rows never rebuild it.
@@ -112,6 +114,11 @@ final class ProjectModel {
     @ObservationIgnored private var mainTask: Task<Void, Never>?
     @ObservationIgnored private var proxyTask: Task<Void, Never>?
     @ObservationIgnored private var frameFillTask: Task<Void, Never>?
+    @ObservationIgnored private var sidecarTask: Task<Void, Never>?
+    /// Set while a file is being opened, so resetting and restoring do not write the sidecar.
+    @ObservationIgnored private var restoring = false
+    /// Output file names of the last Save, kept in the sidecar.
+    @ObservationIgnored private var lastOutputs: [String]?
 
     init() {
         playback.segmentMode = UserDefaults.standard.bool(forKey: "segmentMode")
@@ -160,6 +167,8 @@ final class ProjectModel {
             errorMessage = FFmpegError.notFound("ffmpeg").errorDescription
             return
         }
+        flushSidecar()  // the previous file's pending edits
+        restoring = true
         mainTask?.cancel()
         proxyTask?.cancel()
         frameFillTask?.cancel()
@@ -172,6 +181,8 @@ final class ProjectModel {
         discarded = [false]
         selectedCut = nil
         hasDetected = false
+        edited = false
+        lastOutputs = nil
         proxyProgress = nil
 
         runMain("영상 분석 중") { [self] in
@@ -182,6 +193,7 @@ final class ProjectModel {
             self.info = info
             playback.duration = info.duration
             updateBounds()
+            restoreSidecar(for: url, duration: info.duration)
             thumbnail = try await MediaService.frame(url, at: 0)
             startProxy(url: url, info: info)
 
@@ -224,6 +236,14 @@ final class ProjectModel {
 
     func detectCuts() {
         guard let url = videoURL, let info else { return }
+        if edited {
+            let alert = NSAlert()
+            alert.messageText = "손으로 고친 경계가 있습니다"
+            alert.informativeText = "다시 분석하면 지금 경계와 저장/버림 표시를 모두 새로 만듭니다. 계속할까요?"
+            alert.addButton(withTitle: "다시 분석")
+            alert.addButton(withTitle: "취소")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
         let threshold = threshold
         let removeJunk = removeJunk
         runMain("구간 분석 중") { [self] in
@@ -231,11 +251,12 @@ final class ProjectModel {
                                                        removeJunk: removeJunk) { p in
                 Task { @MainActor [weak self] in self?.progress = p }
             }
+            edited = false
+            hasDetected = true  // before the cuts, so their change is written to the sidecar
             cuts = edits.cuts
             discarded = edits.discarded
             fillMissingFrames()
             selectedCut = nil
-            hasDetected = true
             let dropped = edits.discarded.filter { $0 }.count
             infoMessage = edits.cuts.isEmpty
                 ? "장면 전환을 찾지 못했습니다. 감도를 높여 보세요."
@@ -256,6 +277,8 @@ final class ProjectModel {
         discarded.insert(discarded[segment], at: segment + 1)  // both halves keep the old flag
         fillMissingFrames()
         hasDetected = true
+        edited = true
+        scheduleSidecarSave()
         let index = cuts.firstIndex(of: time)
         selectedCut = index
         return index
@@ -267,11 +290,13 @@ final class ProjectModel {
         let lower = (index > 0 ? cuts[index - 1] : 0) + Self.minGap
         let upper = (index < cuts.count - 1 ? cuts[index + 1] : duration) - Self.minGap
         guard lower <= upper else { return }
+        edited = true
         cuts[index] = min(max(time, lower), upper)
     }
 
     func removeCut(_ index: Int) {
         guard cuts.indices.contains(index) else { return }
+        edited = true
         cuts.remove(at: index)
         // Merged segment is discarded only if both sides were.
         discarded[index] = discarded[index] && discarded[index + 1]
@@ -319,8 +344,9 @@ final class ProjectModel {
 
     func toggleDiscard(_ segment: Int) {
         guard discarded.indices.contains(segment) else { return }
-        discarded[segment].toggle()
         hasDetected = true
+        edited = true
+        discarded[segment].toggle()
     }
 
     func toggleDiscardAtPlayhead() {
@@ -381,6 +407,8 @@ final class ProjectModel {
                 }
                 done += segment.duration
             }
+            lastOutputs = outputs.map { "\(folder.lastPathComponent)/\($0.lastPathComponent)" }
+            flushSidecar()
             let alert = NSAlert()
             alert.messageText = "\(segments.count)개 파일을 '\(folder.lastPathComponent)' 폴더에 저장했습니다"
             alert.informativeText = outputs.map(\.lastPathComponent).prefix(8).joined(separator: "\n")
@@ -390,6 +418,53 @@ final class ProjectModel {
             if alert.runModal() == .alertSecondButtonReturn {
                 NSWorkspace.shared.activateFileViewerSelecting(outputs)
             }
+        }
+    }
+
+    // MARK: Sidecar (<file>.videocutter.json)
+
+    private func restoreSidecar(for url: URL, duration: Double) {
+        defer { restoring = false }
+        guard let saved = SidecarStore.load(for: url) else { return }
+        let restored = saved.cuts.filter { $0 > 0 && $0 < duration }.sorted()
+        threshold = saved.threshold
+        removeJunk = saved.removeJunk
+        cuts = restored
+        discarded = saved.discarded.count == restored.count + 1
+            ? saved.discarded : Array(repeating: false, count: restored.count + 1)
+        edited = saved.edited
+        lastOutputs = saved.outputs
+        hasDetected = true
+        if let p = saved.position, p > 0, p < duration { playback.seek(to: p) }
+        infoMessage = "저장된 경계 \(restored.count)개를 불러왔습니다 (\(SidecarStore.url(for: url).lastPathComponent)). ⌘K로 다시 분석할 수 있습니다."
+    }
+
+    /// Writes the sidecar shortly after the last change (cut drags change it many times a second).
+    private func scheduleSidecarSave() {
+        guard !restoring, hasDetected, videoURL != nil, info != nil else { return }
+        sidecarTask?.cancel()
+        sidecarTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled else { return }
+            self?.writeSidecar()
+        }
+    }
+
+    /// Writes a pending sidecar save right away (before opening another file or closing).
+    func flushSidecar() {
+        sidecarTask?.cancel()
+        writeSidecar()
+    }
+
+    private func writeSidecar() {
+        sidecarTask = nil
+        guard !restoring, hasDetected, let url = videoURL, info != nil else { return }
+        let sidecar = Sidecar(cuts: cuts, discarded: discarded, threshold: threshold, removeJunk: removeJunk,
+                              edited: edited, position: playback.currentTime, outputs: lastOutputs)
+        do {
+            try SidecarStore.save(sidecar, for: url)
+        } catch {
+            infoMessage = "경계 정보를 저장하지 못했습니다: \(error.localizedDescription)"
         }
     }
 
