@@ -11,19 +11,37 @@ struct TimedFrame {
 extension Array where Element == TimedFrame {
     /// The image whose time is nearest to `t`, preferring frames inside `range` (so a segment never
     /// shows a picture from its neighbour). Assumes the array is sorted by time.
+    ///
+    /// Binary search, then walks outward in order of distance, so a lookup touches only the frames
+    /// around `t` (the timeline does one per thumbnail cell).
     func image(near t: Double, within range: ClosedRange<Double>? = nil) -> NSImage? {
-        var best: NSImage?, bestDistance = Double.infinity
-        var fallback: NSImage?, fallbackDistance = Double.infinity
-        for f in self {
-            guard let image = f.image else { continue }
-            let d = abs(f.time - t)
-            if let range, !range.contains(f.time) {
-                if d < fallbackDistance { fallback = image; fallbackDistance = d }
-            } else if d < bestDistance {
-                best = image; bestDistance = d
+        var lo = 0, hi = count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if self[mid].time < t { lo = mid + 1 } else { hi = mid }
+        }
+        var left = lo - 1, right = lo
+        var fallback: NSImage?
+        while left >= 0 || right < count {
+            // Next nearest frame.
+            let useLeft = right >= count || (left >= 0 && t - self[left].time <= self[right].time - t)
+            let f = useLeft ? self[left] : self[right]
+            if useLeft { left -= 1 } else { right += 1 }
+            guard let range else {
+                if let image = f.image { return image }
+                continue
+            }
+            if range.contains(f.time) {
+                if let image = f.image { return image }
+            } else {
+                if fallback == nil { fallback = f.image }
+                // Past the range on both sides: nothing inside it has an image.
+                let leftOut = left < 0 || self[left].time < range.lowerBound
+                let rightOut = right >= count || self[right].time > range.upperBound
+                if leftOut && rightOut, fallback != nil { return fallback }
             }
         }
-        return best ?? fallback
+        return fallback
     }
 }
 
@@ -37,9 +55,16 @@ final class ProjectModel {
     private(set) var frames: [TimedFrame] = []
 
     // Editing
-    private(set) var cuts: [Double] = []
+    private(set) var cuts: [Double] = [] { didSet { updateBounds() } }
     /// One flag per segment (cuts.count + 1): discarded segments are not saved.
-    private(set) var discarded: [Bool] = [false]
+    private(set) var discarded: [Bool] = [false] { didSet { updateLabels() } }
+
+    /// Segment bounds including the start and end: segment i is bounds[i]..<bounds[i + 1].
+    /// Cached with `cuts` so timeline rows never rebuild it.
+    private(set) var bounds: [Double] = [0, 0.001]
+    /// Saved file number per segment ("01", "02", …), nil for discarded ones.
+    private(set) var fileLabels: [String?] = ["01"]
+
     /// Detect solid-color / noise gaps between takes and discard them.
     var removeJunk = true
     var selectedCut: Int?
@@ -62,6 +87,21 @@ final class ProjectModel {
     @ObservationIgnored private var mainTask: Task<Void, Never>?
     @ObservationIgnored private var proxyTask: Task<Void, Never>?
     @ObservationIgnored private var frameFillTask: Task<Void, Never>?
+
+    private func updateBounds() {
+        let end = max(duration, 0.001)
+        bounds = [0.0] + cuts + [end]
+    }
+
+    private func updateLabels() {
+        let digits = max(2, String(max(1, discarded.filter { !$0 }.count)).count)
+        var n = 0
+        fileLabels = discarded.map { d in
+            if d { return nil }
+            n += 1
+            return String(format: "%0\(digits)d", n)
+        }
+    }
 
     var duration: Double { info?.duration ?? 0 }
     var frameDuration: Double { info?.frameDuration ?? 1.0 / 30 }
@@ -108,6 +148,7 @@ final class ProjectModel {
             }
             self.info = info
             playback.duration = info.duration
+            updateBounds()
             thumbnail = try await MediaService.frame(url, at: 0)
             startProxy(url: url, info: info)
 
@@ -226,9 +267,21 @@ final class ProjectModel {
         playback.seek(to: cutDisplayTime(i))
     }
 
-    /// Index of the segment containing `time`.
+    /// Index of the segment containing `time` (a cut belongs to the segment it starts). Binary search.
     func segmentIndex(at time: Double) -> Int {
-        cuts.firstIndex(where: { time < $0 }) ?? cuts.count
+        var lo = 0, hi = cuts.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if cuts[mid] <= time { lo = mid + 1 } else { hi = mid }
+        }
+        return lo
+    }
+
+    /// Segments overlapping t0..<t1.
+    func segments(in t0: Double, _ t1: Double) -> Range<Int> {
+        let first = segmentIndex(at: t0)
+        let last = t1 >= duration ? cuts.count : segmentIndex(at: max(t0, t1 - 1e-9))
+        return first..<(max(first, last) + 1)
     }
 
     func toggleDiscard(_ segment: Int) {

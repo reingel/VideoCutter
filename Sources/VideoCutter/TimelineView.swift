@@ -12,7 +12,9 @@ struct TimelineView: View {
 
     @ViewState private var width: CGFloat = 0
     @ViewState private var drag: DragMode?
-    @ViewState private var hover: CGPoint?
+    /// Pointer position, kept outside this view's state so moving the mouse (or scrolling the
+    /// rows under it) redraws only the hover line, not every row.
+    @ViewState private var hover = HoverPoint()
 
     private enum DragMode {
         case scrub
@@ -57,22 +59,26 @@ struct TimelineView: View {
 
     var body: some View {
         let layout = layout
-        let content = VStack(spacing: Self.rowSpacing) {
+        // Lazy, so only the rows on screen are rebuilt when thumbnails arrive or the playhead moves.
+        let content = LazyVStack(spacing: Self.rowSpacing) {
             ForEach(0..<layout.rows, id: \.self) { r in
                 TimelineRow(model: model, t0: Double(r) * layout.rowDuration,
                             t1: Double(r + 1) * layout.rowDuration, width: layout.rowWidth,
                             isLast: r == layout.rows - 1)
+                    .equatable()
                     .frame(width: layout.rowWidth, height: Self.rowHeight)
                     .id(r)
             }
         }
         .frame(width: layout.rowWidth, alignment: .leading)
-        .overlay(alignment: .topLeading) { hoverIndicator(layout) }
+        .overlay(alignment: .topLeading) {
+            HoverIndicator(hover: hover, active: drag == nil) { hoverMark($0, layout) }
+        }
         .contentShape(Rectangle())
         .onContinuousHover { phase in
             switch phase {
-            case .active(let p): hover = p
-            case .ended: hover = nil
+            case .active(let p): hover.point = p
+            case .ended: hover.point = nil
             }
         }
         .gesture(dragGesture(layout))
@@ -114,21 +120,18 @@ struct TimelineView: View {
     // MARK: Hover
 
     /// A faint line and time badge under the mouse pointer.
-    @ViewBuilder
-    private func hoverIndicator(_ layout: Layout) -> some View {
-        if let p = hover, drag == nil {
-            let hit = locate(p, layout)
-            let top = CGFloat(hit.row) * (Self.rowHeight + Self.rowSpacing)
-            ZStack(alignment: .topLeading) {
+    private func hoverMark(_ p: CGPoint, _ layout: Layout) -> some View {
+        let hit = locate(p, layout)
+        let top = CGFloat(hit.row) * (Self.rowHeight + Self.rowSpacing)
+        return ZStack(alignment: .topLeading) {
                 Rectangle()
                     .fill(Color.white.opacity(0.55))
                     .frame(width: 1, height: Self.rowHeight)
                     .offset(x: hit.xInRow, y: top)
                 TimeBadge(time: hit.time, color: Color(white: 0.15), textColor: .white)
                     .offset(x: badgeX(hit.xInRow, layout), y: top + 2)
-            }
-            .allowsHitTesting(false)
         }
+        .allowsHitTesting(false)
     }
 
     private func badgeX(_ x: CGFloat, _ layout: Layout) -> CGFloat {
@@ -150,10 +153,16 @@ struct TimelineView: View {
     /// The cut line under the pointer (same row, within a few points), if any.
     private func cutNear(_ p: CGPoint, _ layout: Layout) -> Int? {
         let hit = locate(p, layout)
+        // Only the cuts within the hit slop of the pointer (binary search, not a scan of all cuts).
+        let slop = Double(hitSlop / layout.rowWidth) * layout.rowDuration
         let t0 = Double(hit.row) * layout.rowDuration
-        return model.cuts.enumerated()
-            .filter { $0.element >= t0 && $0.element <= t0 + layout.rowDuration }
-            .map { ($0.offset, abs(CGFloat(($0.element - t0) / layout.rowDuration) * layout.rowWidth - hit.xInRow)) }
+        let cuts = model.cuts
+        let first = model.segmentIndex(at: hit.time - slop - 1e-9)
+        let last = min(cuts.count, model.segmentIndex(at: hit.time + slop))
+        guard first < last else { return nil }
+        return (first..<last)
+            .filter { cuts[$0] >= t0 && cuts[$0] <= t0 + layout.rowDuration }
+            .map { ($0, abs(CGFloat((cuts[$0] - t0) / layout.rowDuration) * layout.rowWidth - hit.xInRow)) }
             .filter { $0.1 <= hitSlop }
             .min { $0.1 < $1.1 }?.0
     }
@@ -209,21 +218,35 @@ struct TimelineView: View {
 /// Forces the enclosing NSScrollView to show a permanent (legacy-style) vertical scrollbar instead
 /// of the overlay scroller that only appears while scrolling.
 private struct AlwaysShowScroller: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView()
-        DispatchQueue.main.async { Self.configure(view) }
-        return view
-    }
+    func makeNSView(context: Context) -> NSView { ConfiguringView() }
 
-    func updateNSView(_ view: NSView, context: Context) {
-        DispatchQueue.main.async { Self.configure(view) }
-    }
+    func updateNSView(_ view: NSView, context: Context) {}
 
-    private static func configure(_ view: NSView) {
-        guard let scrollView = view.enclosingScrollView else { return }
-        scrollView.scrollerStyle = .legacy
-        scrollView.hasVerticalScroller = true
-        scrollView.autohidesScrollers = false
+    /// Configures the scroll view once it is inside one (not on every SwiftUI update).
+    private final class ConfiguringView: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let scrollView = enclosingScrollView else { return }
+            scrollView.scrollerStyle = .legacy
+            scrollView.hasVerticalScroller = true
+            scrollView.autohidesScrollers = false
+        }
+    }
+}
+
+@Observable
+final class HoverPoint {
+    var point: CGPoint?
+}
+
+/// Draws the hover mark; the only view that reads the pointer position.
+private struct HoverIndicator<Mark: View>: View {
+    let hover: HoverPoint
+    let active: Bool
+    let mark: (CGPoint) -> Mark
+
+    var body: some View {
+        if active, let p = hover.point { mark(p) }
     }
 }
 
@@ -257,55 +280,39 @@ func formatTime(_ t: Double) -> String {
 
 // MARK: - Row
 
-private struct TimelineRow: View {
+private struct TimelineRow: View, Equatable {
     let model: ProjectModel
     let t0: Double
     let t1: Double
     let width: CGFloat
     let isLast: Bool
 
+    static func == (a: TimelineRow, b: TimelineRow) -> Bool {
+        a.model === b.model && a.t0 == b.t0 && a.t1 == b.t1 && a.width == b.width && a.isLast == b.isLast
+    }
+
     private func x(_ t: Double) -> CGFloat { CGFloat((t - t0) / (t1 - t0)) * width }
 
     var body: some View {
-        let duration = max(model.duration, 0.001)
-        let bounds = [0.0] + model.cuts + [duration]
-        let numbers = fileNumbers(model.discarded)
+        // Only this row's segments (binary search over the cached bounds), never the whole file.
+        let bounds = model.bounds
+        let range = model.segments(in: t0, t1).clamped(to: 0..<(bounds.count - 1))
+        let cuts = model.cuts
+        // Cut i is the start of segment i + 1.
+        let cutRange = max(0, range.lowerBound - 1)..<min(cuts.count, range.upperBound)
         ZStack(alignment: .topLeading) {
             VStack(spacing: 0) {
-                // Segment labels: file number for kept segments, "버림" for discarded ones.
-                ZStack(alignment: .topLeading) {
-                    Color(nsColor: .windowBackgroundColor)
-                    ForEach(0..<(bounds.count - 1), id: \.self) { i in
-                        let a = max(bounds[i], t0), b = min(bounds[i + 1], t1)
-                        if b > a {
-                            let x0 = x(a), x1 = x(b)
-                            let label = i < numbers.count ? numbers[i] : nil
-                            Text(label ?? "버림")
-                                .font(.caption.monospacedDigit().weight(.semibold))
-                                .strikethrough(label == nil)
-                                .foregroundStyle(label == nil ? Color.secondary : Color.primary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1)
-                                .background(label == nil ? Color.clear : Color.accentColor.opacity(0.3),
-                                            in: Capsule())
-                                .fixedSize()
-                                .frame(width: max(0, x1 - x0), height: TimelineView.rulerHeight)
-                                .offset(x: x0)
-                                .opacity(x1 - x0 > 26 ? 1 : 0)
-                        }
-                    }
-                }
-                .frame(height: TimelineView.rulerHeight)
-                .clipped()
-
+                labels(bounds: bounds, range: range)
                 FilmStrip(frames: model.frames, aspect: model.info?.aspect ?? 4.0 / 3.0,
-                          bounds: bounds, frameDuration: model.frameDuration, t0: t0, t1: t1)
+                          bounds: Array(bounds[range.lowerBound...range.upperBound]),
+                          frameDuration: model.frameDuration, t0: t0, t1: t1)
                     .equatable()
                     .frame(width: width, height: TimelineView.stripHeight)
-                    .overlay(alignment: .topLeading) { discardOverlay(bounds: bounds) }
+                    .overlay(alignment: .topLeading) { discardOverlay(bounds: bounds, range: range) }
             }
 
-            ForEach(Array(model.cuts.enumerated()), id: \.offset) { i, t in
+            ForEach(cutRange, id: \.self) { i in
+                let t = cuts[i]
                 if t >= t0 && t <= t1 {
                     let selected = model.selectedCut == i
                     Rectangle()
@@ -322,17 +329,48 @@ private struct TimelineRow: View {
         .allowsHitTesting(false)
     }
 
-    private func discardOverlay(bounds: [Double]) -> some View {
-        ZStack(alignment: .topLeading) {
-            ForEach(0..<min(model.discarded.count, bounds.count - 1), id: \.self) { i in
+    /// Segment labels: file number for kept segments, "버림" for discarded ones.
+    private func labels(bounds: [Double], range: Range<Int>) -> some View {
+        let numbers = model.fileLabels
+        return ZStack(alignment: .topLeading) {
+            Color(nsColor: .windowBackgroundColor)
+            ForEach(range, id: \.self) { i in
                 let a = max(bounds[i], t0), b = min(bounds[i + 1], t1)
-                if model.discarded[i], b > a {
+                if b > a {
+                    let x0 = x(a), x1 = x(b)
+                    let label = i < numbers.count ? numbers[i] : nil
+                    Text(label ?? "버림")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .strikethrough(label == nil)
+                        .foregroundStyle(label == nil ? Color.secondary : Color.primary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(label == nil ? Color.clear : Color.accentColor.opacity(0.3),
+                                    in: Capsule())
+                        .fixedSize()
+                        .frame(width: max(0, x1 - x0), height: TimelineView.rulerHeight)
+                        .offset(x: x0)
+                        .opacity(x1 - x0 > 26 ? 1 : 0)
+                }
+            }
+        }
+        .frame(height: TimelineView.rulerHeight)
+        .clipped()
+    }
+
+    private func discardOverlay(bounds: [Double], range: Range<Int>) -> some View {
+        let discarded = model.discarded
+        return ZStack(alignment: .topLeading) {
+            ForEach(range.clamped(to: 0..<discarded.count), id: \.self) { i in
+                let a = max(bounds[i], t0), b = min(bounds[i + 1], t1)
+                if discarded[i], b > a {
                     ZStack {
                         Color.black.opacity(0.7)
-                        Image(systemName: "xmark")
-                            .font(.system(size: 18, weight: .bold))
-                            .foregroundStyle(.white.opacity(0.6))
-                            .opacity(x(b) - x(a) > 30 ? 1 : 0)
+                        // Shrinks with the segment but never below 8pt, so narrow segments still show it.
+                        let side = max(8, min(18, x(b) - x(a) - 4))
+                        XMark()
+                            .stroke(.white.opacity(0.75), style: StrokeStyle(lineWidth: side < 12 ? 2 : 3, lineCap: .round))
+                            .frame(width: side, height: side)
                     }
                     .frame(width: max(0, x(b) - x(a)), height: TimelineView.stripHeight)
                     .offset(x: x(a))
@@ -341,16 +379,6 @@ private struct TimelineRow: View {
         }
         .frame(width: width, height: TimelineView.stripHeight, alignment: .topLeading)
     }
-
-    /// Saved file numbers in order (nil for discarded segments).
-    private func fileNumbers(_ discarded: [Bool]) -> [String?] {
-        var n = 0
-        return discarded.map { d in
-            if d { return nil }
-            n += 1
-            return "\(n)"
-        }
-    }
 }
 
 /// Thumbnails for one row's time slice, laid out per segment so cells never straddle a cut line;
@@ -358,7 +386,7 @@ private struct TimelineRow: View {
 private struct FilmStrip: View, Equatable {
     let frames: [TimedFrame]
     let aspect: Double
-    let bounds: [Double]   // 0, cuts..., duration
+    let bounds: [Double]   // bounds of the segments overlapping this row (first start … last end)
     let frameDuration: Double
     let t0: Double
     let t1: Double
@@ -470,5 +498,15 @@ private struct RowFollower: View {
                 guard enabled else { return }
                 proxy.scrollTo(r)
             }
+    }
+}
+
+/// An "×" that scales with its frame (the SF Symbol has a fixed minimum look).
+struct XMark: Shape {
+    func path(in r: CGRect) -> Path {
+        var p = Path()
+        p.move(to: CGPoint(x: r.minX, y: r.minY)); p.addLine(to: CGPoint(x: r.maxX, y: r.maxY))
+        p.move(to: CGPoint(x: r.maxX, y: r.minY)); p.addLine(to: CGPoint(x: r.minX, y: r.maxY))
+        return p
     }
 }
