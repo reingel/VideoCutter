@@ -1,0 +1,366 @@
+import AppKit
+import Observation
+import UniformTypeIdentifiers
+
+/// A timeline thumbnail and the time it was taken at (image is nil while it is being extracted).
+struct TimedFrame {
+    var time: Double
+    var image: NSImage?
+}
+
+extension Array where Element == TimedFrame {
+    /// The image whose time is nearest to `t`, preferring frames inside `range` (so a segment never
+    /// shows a picture from its neighbour). Assumes the array is sorted by time.
+    func image(near t: Double, within range: ClosedRange<Double>? = nil) -> NSImage? {
+        var best: NSImage?, bestDistance = Double.infinity
+        var fallback: NSImage?, fallbackDistance = Double.infinity
+        for f in self {
+            guard let image = f.image else { continue }
+            let d = abs(f.time - t)
+            if let range, !range.contains(f.time) {
+                if d < fallbackDistance { fallback = image; fallbackDistance = d }
+            } else if d < bestDistance {
+                best = image; bestDistance = d
+            }
+        }
+        return best ?? fallback
+    }
+}
+
+@Observable
+@MainActor
+final class ProjectModel {
+    // Source
+    private(set) var videoURL: URL?
+    private(set) var info: VideoInfo?
+    private(set) var thumbnail: NSImage?
+    private(set) var frames: [TimedFrame] = []
+
+    // Editing
+    private(set) var cuts: [Double] = []
+    /// One flag per segment (cuts.count + 1): discarded segments are not saved.
+    private(set) var discarded: [Bool] = [false]
+    /// Detect solid-color / noise gaps between takes and discard them.
+    var removeJunk = true
+    var selectedCut: Int?
+    var threshold: Double = 10
+    private(set) var hasDetected = false
+
+    // Status
+    private(set) var busy: String?
+    private(set) var progress: Double?
+    private(set) var proxyProgress: Double?
+    var errorMessage: String?
+    var infoMessage: String?
+
+    let playback = PlaybackController()
+
+    static let timelineFrameHeight = 90
+    /// Cuts closer than this to each other (or the ends) are rejected.
+    static let minGap = 0.2
+
+    @ObservationIgnored private var mainTask: Task<Void, Never>?
+    @ObservationIgnored private var proxyTask: Task<Void, Never>?
+    @ObservationIgnored private var frameFillTask: Task<Void, Never>?
+
+    var duration: Double { info?.duration ?? 0 }
+    var frameDuration: Double { info?.frameDuration ?? 1.0 / 30 }
+    var isBusy: Bool { busy != nil }
+    var segmentCount: Int { info == nil ? 0 : cuts.count + 1 }
+    var keptCount: Int { info == nil ? 0 : discarded.filter { !$0 }.count }
+
+    // MARK: Open
+
+    func chooseFile() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        var types: [UTType] = [.mpeg4Movie]
+        if let asf = UTType(filenameExtension: "asf") { types.append(asf) }
+        panel.allowedContentTypes = types
+        panel.message = "비디오 파일(.mp4, .asf)을 선택하세요"
+        if panel.runModal() == .OK, let url = panel.url { open(url) }
+    }
+
+    func open(_ url: URL) {
+        guard FFmpeg.isAvailable else {
+            errorMessage = FFmpegError.notFound("ffmpeg").errorDescription
+            return
+        }
+        mainTask?.cancel()
+        proxyTask?.cancel()
+        frameFillTask?.cancel()
+        playback.unload()
+        videoURL = url
+        info = nil
+        thumbnail = nil
+        frames = []
+        cuts = []
+        discarded = [false]
+        selectedCut = nil
+        hasDetected = false
+        proxyProgress = nil
+
+        runMain("영상 분석 중") { [self] in
+            let info = try await MediaService.probe(url)
+            guard info.duration > 0 else {
+                throw FFmpegError.failed(tool: "ffprobe", status: 0, message: "영상 길이를 알 수 없습니다.")
+            }
+            self.info = info
+            playback.duration = info.duration
+            thumbnail = try await MediaService.frame(url, at: 0)
+            startProxy(url: url, info: info)
+
+            let count = min(300, max(40, Int(info.duration / 2)))  // enough detail when zoomed in
+            frames = (0..<count).map { TimedFrame(time: MediaService.timelineFrameTime($0, count: count,
+                                                                                     duration: info.duration)) }
+            busy = "타임라인 생성 중"
+            var done = 0
+            try await MediaService.timelineFrames(url, duration: info.duration, count: count,
+                                                  height: Self.timelineFrameHeight) { [weak self] i, image in
+                guard let self, self.videoURL == url, i < self.frames.count else { return }
+                self.frames[i].image = image
+                done += 1
+                self.progress = Double(done) / Double(count)
+            }
+        }
+    }
+
+    private func startProxy(url: URL, info: VideoInfo) {
+        proxyTask?.cancel()
+        proxyProgress = 0
+        proxyTask = Task { [weak self] in
+            do {
+                let playable = try await MediaService.playableURL(for: url, info: info) { p in
+                    Task { @MainActor in self?.proxyProgress = p }
+                }
+                guard let self, self.videoURL == url else { return }
+                self.proxyProgress = nil
+                self.playback.load(playable)
+            } catch is CancellationError {
+            } catch {
+                guard let self, self.videoURL == url else { return }
+                self.proxyProgress = nil
+                self.errorMessage = "재생용 파일을 만들지 못했습니다.\n\(error.localizedDescription)"
+            }
+        }
+    }
+
+    // MARK: Cut detection
+
+    func detectCuts() {
+        guard let url = videoURL, let info else { return }
+        let threshold = threshold
+        let removeJunk = removeJunk
+        runMain("구간 분석 중") { [self] in
+            let edits = try await MediaService.analyze(url, info: info, threshold: threshold,
+                                                       removeJunk: removeJunk) { p in
+                Task { @MainActor [weak self] in self?.progress = p }
+            }
+            cuts = edits.cuts
+            discarded = edits.discarded
+            fillMissingFrames()
+            selectedCut = nil
+            hasDetected = true
+            let dropped = edits.discarded.filter { $0 }.count
+            infoMessage = edits.cuts.isEmpty
+                ? "장면 전환을 찾지 못했습니다. 감도를 높여 보세요."
+                : (dropped > 0 ? "단색·노이즈 구간 \(dropped)개는 저장하지 않습니다. 구간 번호를 클릭하면 저장/버림이 바뀝니다." : nil)
+        }
+    }
+
+    // MARK: Editing
+
+    /// Adds a cut and returns its index, or nil when it is too close to an existing cut or an end.
+    @discardableResult
+    func addCut(at time: Double) -> Int? {
+        guard info != nil, time > Self.minGap, time < duration - Self.minGap else { return nil }
+        guard !cuts.contains(where: { abs($0 - time) < Self.minGap }) else { return nil }
+        let segment = segmentIndex(at: time)
+        cuts.append(time)
+        cuts.sort()
+        discarded.insert(discarded[segment], at: segment + 1)  // both halves keep the old flag
+        fillMissingFrames()
+        hasDetected = true
+        let index = cuts.firstIndex(of: time)
+        selectedCut = index
+        return index
+    }
+
+    /// Moves a cut, clamped between its neighbours so indices stay stable.
+    func moveCut(_ index: Int, to time: Double) {
+        guard cuts.indices.contains(index) else { return }
+        let lower = (index > 0 ? cuts[index - 1] : 0) + Self.minGap
+        let upper = (index < cuts.count - 1 ? cuts[index + 1] : duration) - Self.minGap
+        guard lower <= upper else { return }
+        cuts[index] = min(max(time, lower), upper)
+    }
+
+    func removeCut(_ index: Int) {
+        guard cuts.indices.contains(index) else { return }
+        cuts.remove(at: index)
+        // Merged segment is discarded only if both sides were.
+        discarded[index] = discarded[index] && discarded[index + 1]
+        discarded.remove(at: index + 1)
+        selectedCut = nil
+    }
+
+    func removeSelectedCut() {
+        if let selectedCut { removeCut(selectedCut) }
+    }
+
+    /// Where to put the playhead to show the first frame after cut `i`. A cut sits on a frame's
+    /// timestamp; nudging a quarter frame later keeps rounding from showing the previous frame.
+    func cutDisplayTime(_ i: Int) -> Double {
+        min(duration, cuts[i] + frameDuration * 0.25)
+    }
+
+    /// Moves the selected cut (or the one nearest the playhead) by whole frames and shows it.
+    func nudgeCut(frames: Int) {
+        guard !cuts.isEmpty else { return }
+        let t = playback.currentTime
+        let i = selectedCut ?? cuts.indices.min { abs(cuts[$0] - t) < abs(cuts[$1] - t) }!
+        selectedCut = i
+        moveCut(i, to: cuts[i] + Double(frames) * frameDuration)
+        playback.pause()
+        playback.seek(to: cutDisplayTime(i))
+    }
+
+    /// Index of the segment containing `time`.
+    func segmentIndex(at time: Double) -> Int {
+        cuts.firstIndex(where: { time < $0 }) ?? cuts.count
+    }
+
+    func toggleDiscard(_ segment: Int) {
+        guard discarded.indices.contains(segment) else { return }
+        discarded[segment].toggle()
+        hasDetected = true
+    }
+
+    func toggleDiscardAtPlayhead() {
+        toggleDiscard(segmentIndex(at: playback.currentTime))
+    }
+
+    func addCutAtPlayhead() {
+        addCut(at: playback.currentTime)
+    }
+
+    func jumpToCut(forward: Bool) {
+        let t = playback.currentTime
+        let eps = frameDuration * 0.5
+        let target: Double? = forward
+            ? cuts.first(where: { $0 > t + eps }) ?? duration
+            : cuts.last(where: { $0 < t - eps }) ?? 0
+        if let target {
+            playback.pause()  // jumping to a cut is for checking it: stop there
+            selectedCut = cuts.firstIndex(of: target)
+            playback.seek(to: selectedCut.map(cutDisplayTime) ?? target)
+        }
+    }
+
+    // MARK: Save
+
+    func save() {
+        guard let url = videoURL, let info else { return }
+        let segments = zip(MediaService.segments(cuts: cuts, info: info), discarded)
+            .filter { !$0.1 }.map(\.0)
+        guard !segments.isEmpty else {
+            errorMessage = "저장할 구간이 없습니다. 모든 구간이 버림으로 표시되어 있습니다."
+            return
+        }
+        let outputs = MediaService.outputURLs(for: url, count: segments.count)
+        let existing = outputs.filter { FileManager.default.fileExists(atPath: $0.path) }
+        if !existing.isEmpty {
+            let alert = NSAlert()
+            alert.messageText = "같은 이름의 파일이 \(existing.count)개 있습니다"
+            alert.informativeText = existing.prefix(5).map(\.lastPathComponent).joined(separator: "\n")
+                + (existing.count > 5 ? "\n…" : "") + "\n\n덮어쓸까요?"
+            alert.addButton(withTitle: "덮어쓰기")
+            alert.addButton(withTitle: "취소")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        playback.pause()
+        let total = segments.reduce(0) { $0 + $1.duration }
+        runMain("저장 중") { [self] in
+            var done = 0.0
+            for (i, segment) in segments.enumerated() {
+                busy = "저장 중 (\(i + 1)/\(segments.count))"
+                let base = done
+                try await MediaService.exportSegment(url, info: info, segment: segment, to: outputs[i]) { t in
+                    Task { @MainActor [weak self] in
+                        self?.progress = total > 0 ? min(1, (base + min(t, segment.duration)) / total) : nil
+                    }
+                }
+                done += segment.duration
+            }
+            let alert = NSAlert()
+            alert.messageText = "\(segments.count)개 파일을 저장했습니다"
+            alert.informativeText = outputs.map(\.lastPathComponent).prefix(8).joined(separator: "\n")
+                + (outputs.count > 8 ? "\n…" : "")
+            alert.addButton(withTitle: "확인")
+            alert.addButton(withTitle: "Finder에서 보기")
+            if alert.runModal() == .alertSecondButtonReturn {
+                NSWorkspace.shared.activateFileViewerSelecting(outputs)
+            }
+        }
+    }
+
+    // MARK: Task plumbing
+
+    func cancel() {
+        mainTask?.cancel()
+        mainTask = nil
+        busy = nil
+        progress = nil
+    }
+
+    private func runMain(_ label: String, _ work: @escaping @MainActor () async throws -> Void) {
+        mainTask?.cancel()
+        busy = label
+        progress = nil
+        mainTask = Task { [weak self] in
+            do {
+                try await work()
+            } catch is CancellationError {
+            } catch {
+                if !Task.isCancelled { self?.errorMessage = error.localizedDescription }
+            }
+            if !Task.isCancelled {
+                self?.busy = nil
+                self?.progress = nil
+            }
+        }
+    }
+
+    // MARK: Thumbnails
+
+    /// Extracts a thumbnail at the middle of every segment that has none, so each segment on the
+    /// timeline shows its own picture.
+    private func fillMissingFrames() {
+        guard let url = videoURL, duration > 0 else { return }
+        let bounds = [0.0] + cuts + [duration]
+        let missing = zip(bounds, bounds.dropFirst())
+            .filter { a, b in !frames.contains { $0.time >= a && $0.time <= b - frameDuration } }
+            .map { ($0 + $1) / 2 }
+        guard !missing.isEmpty else { return }
+        for t in missing { frames.append(TimedFrame(time: t)) }
+        frames.sort { $0.time < $1.time }
+        let previous = frameFillTask
+        frameFillTask = Task { [weak self] in
+            await previous?.value  // keep extractions sequential and in order
+            for t in missing {
+                if Task.isCancelled { return }
+                let image = try? await MediaService.frame(url, at: t, height: Self.timelineFrameHeight)
+                guard let self, self.videoURL == url,
+                      let i = self.frames.firstIndex(where: { $0.time == t }) else { return }
+                self.frames[i].image = image
+            }
+        }
+    }
+
+    /// The timeline frame nearest to `time`, used as a preview before the player is ready.
+    func nearestFrame(to time: Double) -> NSImage? {
+        guard duration > 0, time > duration / Double(max(1, frames.count)) * 0.5 else { return thumbnail }
+        return frames.image(near: time) ?? thumbnail
+    }
+}
