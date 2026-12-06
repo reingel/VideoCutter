@@ -172,6 +172,14 @@ enum MediaService {
         return max(500_000, rate * 85 / 100)
     }
 
+    /// Upper bound of a saved part's size in bytes: CRF usually stays below the cap, so real files
+    /// are often smaller (much smaller for clean H.264 sources). Nil when the source rate is unknown.
+    static func maxExportSize(_ info: VideoInfo, duration: Double) -> Int64? {
+        guard let cap = videoRateCap(info) else { return nil }
+        let bitsPerSecond = Double(cap + (info.hasAudio ? exportAudioRate : 0))
+        return Int64(bitsPerSecond * max(0, duration) / 8 * 1.01)  // + ~1 % container overhead
+    }
+
     static func exportSegment(_ url: URL, info: VideoInfo, segment: Segment, to output: URL,
                               onTime: @escaping @Sendable (Double) -> Void) async throws {
         var filters: [String] = []

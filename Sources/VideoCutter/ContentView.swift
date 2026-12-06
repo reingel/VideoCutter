@@ -114,6 +114,12 @@ struct ContentView: View {
                 .padding(10)
             }
         }
+        .overlay(alignment: .bottomTrailing) {
+            if let info = model.info {
+                SegmentList(model: model, playback: model.playback, info: info)
+                    .padding(10)
+            }
+        }
     }
 
     // MARK: Side panel
@@ -444,5 +450,110 @@ private struct FrameReporter: NSViewRepresentable {
             guard window != nil else { return }
             onChange?(convert(bounds, to: nil))
         }
+    }
+}
+
+/// Bottom-right over the video: every segment with its length and the most its saved file can
+/// take, the one under the playhead highlighted and kept in view. Click a row to go there.
+private struct SegmentList: View {
+    let model: ProjectModel
+    let playback: PlaybackController
+    let info: VideoInfo
+
+    var body: some View {
+        // Only the current index changes while playing; the rows below redraw just when it does.
+        let current = model.segmentIndex(at: playback.currentTime)
+        GeometryReader { geo in
+            SegmentRows(bounds: model.bounds, labels: model.fileLabels, info: info, current: current,
+                        maxHeight: min(12 * 20, max(60, geo.size.height - 40))) { i in  // up to 12 rows, then scroll
+                playback.pause()
+                playback.seek(to: i == 0 ? 0 : model.cutDisplayTime(i - 1))
+            }
+            .equatable()
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+        }
+        .frame(width: 250)
+    }
+}
+
+private struct SegmentRows: View, Equatable {
+    let bounds: [Double]
+    let labels: [String?]
+    let info: VideoInfo
+    let current: Int
+    let maxHeight: CGFloat
+    let select: (Int) -> Void
+
+    static func == (a: SegmentRows, b: SegmentRows) -> Bool {
+        a.current == b.current && a.maxHeight == b.maxHeight && a.bounds == b.bounds && a.labels == b.labels
+            && a.info.duration == b.info.duration
+    }
+
+    private static let rowHeight: CGFloat = 20
+
+    private func size(_ length: Double) -> String {
+        MediaService.maxExportSize(info, duration: length)
+            .map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "—"
+    }
+
+    var body: some View {
+        let count = max(0, bounds.count - 1)
+        let lengths = (0..<count).map { bounds[$0 + 1] - bounds[$0] }
+        let kept = (0..<count).filter { labels.indices.contains($0) && labels[$0] != nil }
+        let keptLength = kept.reduce(0) { $0 + lengths[$1] }
+        VStack(alignment: .leading, spacing: 4) {
+            ScrollViewReader { proxy in
+                ScrollView(.vertical) {
+                    LazyVStack(spacing: 0) {
+                        ForEach(0..<count, id: \.self) { i in
+                            row(i, length: lengths[i]).id(i)
+                        }
+                    }
+                }
+                .scrollIndicators(.automatic)
+                .frame(height: min(CGFloat(count) * Self.rowHeight, maxHeight))
+                .onChange(of: current) { _, c in
+                    withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo(c, anchor: .center) }
+                }
+                .onAppear { proxy.scrollTo(current, anchor: .center) }
+            }
+            Divider().overlay(Color.white.opacity(0.3))
+            HStack(spacing: 6) {
+                Text("저장 \(kept.count)개").frame(width: 66, alignment: .leading)
+                Text(formatTime(keptLength)).monospacedDigit()
+                Spacer(minLength: 4)
+                Text("최대 약 \(size(keptLength))").monospacedDigit()
+            }
+            .font(.caption.weight(.semibold))
+            .padding(.horizontal, 6)
+        }
+        .foregroundStyle(.white)
+        .padding(6)
+        .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private func row(_ i: Int, length: Double) -> some View {
+        let label = labels.indices.contains(i) ? labels[i] : nil
+        let isCurrent = i == current
+        return Button { select(i) } label: {
+            HStack(spacing: 6) {
+                Text(label ?? "버림")
+                    .strikethrough(label == nil)
+                    .foregroundStyle(label == nil ? Color.white.opacity(0.5) : Color.white)
+                    .frame(width: 66, alignment: .leading)
+                Text(formatTime(length)).monospacedDigit()
+                Spacer(minLength: 4)
+                Text(label == nil ? "저장 안 함" : size(length))
+                    .monospacedDigit()
+                    .foregroundStyle(label == nil ? Color.white.opacity(0.5) : Color.white)
+            }
+            .font(.caption.weight(isCurrent ? .bold : .regular))
+            .padding(.horizontal, 6)
+            .frame(height: Self.rowHeight)
+            .background(isCurrent ? Color.accentColor.opacity(0.85) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 4))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
