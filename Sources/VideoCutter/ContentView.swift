@@ -91,6 +91,10 @@ struct ContentView: View {
                     Image(systemName: model.playback.isPlaying ? "pause.fill" : "play.fill")
                     Text("\(formatTime(model.playback.currentTime)) / \(formatTime(model.duration))")
                         .monospacedDigit()
+                    Text(model.segmentMode ? "구간" : "연속")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 6).padding(.vertical, 1)
+                        .background(model.segmentMode ? Color.orange : Color.gray, in: Capsule())
                     if let p = model.proxyProgress {
                         Text("재생 준비 중 \(Int(p * 100))%").foregroundStyle(.yellow)
                     }
@@ -126,6 +130,21 @@ struct ContentView: View {
                 }
                 .keyboardShortcut("s")
                 .disabled(model.info == nil || model.isBusy || !model.hasDetected || model.keptCount == 0)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("재생 모드").font(.callout.weight(.medium))
+                Picker("재생 모드", selection: Binding(get: { model.segmentMode },
+                                                    set: { model.segmentMode = $0 })) {
+                    Text("연속 재생").tag(false)
+                    Text("구간 재생").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .help("M 키로 바꿉니다. 구간 재생은 경계선에서 멈추고, Space를 누르면 다음 구간을 이어서 재생합니다.")
+                Text(model.segmentMode ? "경계선에서 멈춥니다 (Space로 이어서 재생)" : "경계선을 무시하고 계속 재생합니다")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -180,6 +199,8 @@ struct ContentView: View {
         ]),
         ("재생 · 커서", [
             ("Space", "재생 / 정지"),
+            ("M", "연속 ↔ 구간 재생"),
+            ("1 / 2", "연속 / 구간 재생"),
             ("드래그", "커서 이동"),
             ("← / →", "커서 1프레임 이동"),
             ("⌘ + ← / →", "커서 1초 이동"),
@@ -283,6 +304,12 @@ struct ContentView: View {
             model.removeSelectedCut()
         case 7 where !shift:  // X
             model.toggleDiscardAtPlayhead()
+        case 46 where !shift:  // M
+            model.segmentMode.toggle()
+        case 18 where !shift:  // 1
+            model.segmentMode = false
+        case 19 where !shift:  // 2
+            model.segmentMode = true
         default:
             guard isC, !shift else { return false }
             model.addCutAtPlayhead()

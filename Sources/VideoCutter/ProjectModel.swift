@@ -65,6 +65,14 @@ final class ProjectModel {
     /// Saved file number per segment ("01", "02", …), nil for discarded ones.
     private(set) var fileLabels: [String?] = ["01"]
 
+    /// Playback mode: true = segment playback (pause at each cut line), false = continuous.
+    var segmentMode: Bool {
+        get { playback.segmentMode }
+        set {
+            playback.segmentMode = newValue
+            UserDefaults.standard.set(newValue, forKey: "segmentMode")
+        }
+    }
     /// Detect solid-color / noise gaps between takes and discard them.
     var removeJunk = true
     var selectedCut: Int?
@@ -88,9 +96,15 @@ final class ProjectModel {
     @ObservationIgnored private var proxyTask: Task<Void, Never>?
     @ObservationIgnored private var frameFillTask: Task<Void, Never>?
 
+    init() {
+        playback.segmentMode = UserDefaults.standard.bool(forKey: "segmentMode")
+    }
+
     private func updateBounds() {
         let end = max(duration, 0.001)
         bounds = [0.0] + cuts + [end]
+        // Segment playback pauses on the first frame of the next take.
+        playback.stops = cuts.map { $0 + frameDuration * 0.25 }
     }
 
     private func updateLabels() {

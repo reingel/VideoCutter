@@ -3,6 +3,9 @@ import Observation
 
 /// Owns the AVPlayer and exposes the playhead position. `currentTime` is meaningful even before
 /// a playable item exists, so the timeline crosshair can be moved while the proxy is being built.
+///
+/// In segment mode, playback pauses by itself at the next cut line (on the first frame of the next
+/// take); Space plays on from there. Continuous mode ignores the cut lines.
 @Observable
 @MainActor
 final class PlaybackController {
@@ -14,8 +17,18 @@ final class PlaybackController {
     /// True for a moment after the playhead is moved by the user (seek or step), to show its time.
     private(set) var isMoving = false
 
+    /// Segment mode: pause at the next stop. Continuous mode (false): play through.
+    var segmentMode = false { didSet { armStop() } }
+    /// Where segment-mode playback pauses (sorted), kept in step by the model.
+    @ObservationIgnored var stops: [Double] = [] {
+        didSet { if stops != oldValue { armStop() } }
+    }
+
     @ObservationIgnored private var timeObserver: Any?
     @ObservationIgnored private var endObserver: NSObjectProtocol?
+    @ObservationIgnored private var boundaryObserver: Any?
+    /// The stop segment mode is waiting for, while playing.
+    @ObservationIgnored private var stopAt: Double?
     @ObservationIgnored private var isSeeking = false
     @ObservationIgnored private var pendingSeek: Double?
     @ObservationIgnored private var movingTask: Task<Void, Never>?
@@ -38,6 +51,8 @@ final class PlaybackController {
                 guard let self, self.isReady, !self.isSeeking, self.pendingSeek == nil else { return }
                 if self.player.rate != 0 { self.currentTime = time.seconds }
                 self.isPlaying = self.player.rate != 0
+                // Backstop in case the boundary observer did not fire.
+                if let stop = self.stopAt, self.isPlaying, time.seconds >= stop + 0.05 { self.reachedStop() }
             }
         }
     }
@@ -50,8 +65,10 @@ final class PlaybackController {
             forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.isPlaying = false
-                if let self { self.currentTime = self.duration }
+                guard let self else { return }
+                self.isPlaying = false
+                self.clearStop()
+                self.currentTime = self.duration
             }
         }
         isReady = true
@@ -61,6 +78,7 @@ final class PlaybackController {
     func unload() {
         player.pause()
         player.replaceCurrentItem(with: nil)
+        clearStop()
         isReady = false
         isPlaying = false
         currentTime = 0
@@ -76,6 +94,7 @@ final class PlaybackController {
             if currentTime >= duration - 0.05 { seek(to: 0) }
             player.play()
             isPlaying = true
+            armStop()
         }
     }
 
@@ -83,6 +102,7 @@ final class PlaybackController {
         player.pause()
         isPlaying = false
         currentTime = player.currentTime().seconds.isFinite ? player.currentTime().seconds : currentTime
+        clearStop()
     }
 
     /// Exact (zero-tolerance) seek. Rapid calls while scrubbing are coalesced so only the latest target is chased.
@@ -90,6 +110,7 @@ final class PlaybackController {
         let t = min(max(0, time), max(0, duration))
         currentTime = t
         markMoving()
+        clearStop()  // re-armed from the new position once the seek lands
         guard isReady else { return }
         if isSeeking {
             pendingSeek = t
@@ -104,6 +125,8 @@ final class PlaybackController {
                 if let next = self.pendingSeek {
                     self.pendingSeek = nil
                     self.seek(to: next)
+                } else {
+                    self.armStop()
                 }
             }
         }
@@ -138,5 +161,36 @@ final class PlaybackController {
             let actual = self.player.currentTime().seconds
             if actual.isFinite { self.currentTime = actual }
         }
+    }
+
+    // MARK: Segment mode
+
+    /// Sets up the pause at the first stop after the playhead (only while playing in segment mode).
+    private func armStop() {
+        clearStop()
+        guard segmentMode, isPlaying, !isSeeking, pendingSeek == nil else { return }
+        let now = player.currentTime().seconds.isFinite ? player.currentTime().seconds : currentTime
+        // A stop at (or just behind) the playhead is where playback resumed from, not the next one.
+        guard let next = stops.first(where: { $0 > now + 0.02 }) else { return }
+        stopAt = next
+        boundaryObserver = player.addBoundaryTimeObserver(
+            forTimes: [NSValue(time: CMTime(seconds: next, preferredTimescale: 90_000))], queue: .main
+        ) { [weak self] in
+            MainActor.assumeIsolated { self?.reachedStop() }
+        }
+    }
+
+    private func clearStop() {
+        if let boundaryObserver { player.removeTimeObserver(boundaryObserver) }
+        boundaryObserver = nil
+        stopAt = nil
+    }
+
+    /// Pauses exactly on the stop (the first frame of the next take).
+    private func reachedStop() {
+        guard segmentMode, isPlaying, let stop = stopAt else { return }
+        player.pause()
+        isPlaying = false
+        seek(to: stop)
     }
 }
