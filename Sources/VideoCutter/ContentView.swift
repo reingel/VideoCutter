@@ -260,16 +260,16 @@ struct ContentView: View {
                     Button { model.zoom(steps: -1) } label: { Image(systemName: "minus.magnifyingglass") }
                         .buttonStyle(.borderless)
                         .disabled(model.zoom <= TimelineView.zoomRange.lowerBound)
-                        .help("타임라인 축소")
+                        .help("타임라인 축소 (⇧ −)")
                     Slider(value: Binding(get: { model.zoom }, set: { model.setZoom($0) }),
                            in: TimelineView.zoomRange, step: 1)
                         .frame(width: 70)
-                        .help("1×는 영상 전체를 한눈에, 4×는 구간 번호가 모두 들어갈 만큼 여러 줄로 펼칩니다. 타임라인 위에서 ⌘ + 마우스 휠(또는 핀치)로도 조절합니다.")
+                        .help("1×는 영상 전체를 한눈에, 4×는 구간 번호가 모두 들어갈 만큼 여러 줄로 펼칩니다. ⇧ + / ⇧ − 키나 타임라인 위 ⌘ + 마우스 휠(또는 핀치)로도 조절합니다.")
                     Text("\(Int(model.zoom))×").monospacedDigit().frame(width: 22, alignment: .leading)
                     Button { model.zoom(steps: 1) } label: { Image(systemName: "plus.magnifyingglass") }
                         .buttonStyle(.borderless)
                         .disabled(model.zoom >= TimelineView.zoomRange.upperBound)
-                        .help("타임라인 확대")
+                        .help("타임라인 확대 (⇧ +)")
                 }
                 .foregroundStyle(.secondary)
                 Text(model.keptCount == model.segmentCount
@@ -351,6 +351,10 @@ struct ContentView: View {
             } else {
                 model.playback.step(dir, frameDuration: model.frameDuration)
             }
+            return true
+        }
+        if mods == .shift, [24, 27, 69, 78].contains(keyCode) {  // ⇧ + '+' / '-' (also keypad): timeline zoom
+            model.zoom(steps: keyCode == 24 || keyCode == 69 ? 1 : -1)
             return true
         }
         guard !mods.contains(.command), !mods.contains(.option) else { return false }
